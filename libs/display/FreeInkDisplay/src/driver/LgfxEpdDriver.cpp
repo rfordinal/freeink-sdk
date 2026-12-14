@@ -197,10 +197,8 @@ bool lastPushUsedCleanBank();
 lgfx::epd_mode::epd_mode_t epdModeFor(RefreshMode m) {
   switch (m) {
     case RefreshMode::Full:
-    case RefreshMode::Half:
-      return lgfx::epd_mode::epd_text;
-    default:
-      return g_fastMode;
+    case RefreshMode::Half: return lgfx::epd_mode::epd_text;
+    default: return g_fastMode;
   }
 }
 
@@ -496,8 +494,16 @@ void LgfxEpdDriver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
 #if FREEINK_DRIVER_LGFX_EPD
   // Anything this path cannot do exactly goes the old way rather than half-way:
   // a misaligned or out-of-panel rectangle, no canvas, or grey on the glass.
+  //
+  // And a board whose clean bank needs a fresh background: normalizeForCleanBank()
+  // decides from the LAST push alone whether pixels may still carry the clean
+  // bank's tag. A whole-panel fast push re-tags every pixel; a window re-tags
+  // only its band, so after one the rest may still be tagged clean and the next
+  // clean would skip them while the check says it need not normalize. No board
+  // sets the flag today (the T5 S3 Pro does not), so this costs nothing now and
+  // keeps the window from quietly breaking that contract later.
   const bool usable = g_windowMode != 0 && g_canvas && fb && w > 0 && h > 0 && (x % 8) == 0 && (w % 8) == 0 &&
-                      x + w <= g_w && y + h <= g_h && !g_greyOnGlass;
+                      x + w <= g_w && y + h <= g_h && !g_greyOnGlass && !g_cleanBankNeedsFreshBackground;
   if (!usable) {
     display(bus, fb, prev, RefreshMode::Fast, turnOff);
     return;
@@ -644,8 +650,7 @@ PanelDriver& lgfxEpdDriver() {
   return instance;
 }
 #elif FREEINK_DRIVER_LGFX_EPD
-#error \
-    "FREEINK_DRIVER_LGFX_EPD requires a board config: define `const LgfxEpdConfig& yourConfig();` in namespace freeink and build with -DFREEINK_LGFX_EPD_CONFIG=yourConfig"
+#error "FREEINK_DRIVER_LGFX_EPD requires a board config: define `const LgfxEpdConfig& yourConfig();` in namespace freeink and build with -DFREEINK_LGFX_EPD_CONFIG=yourConfig"
 #else
 // Driver not selected in this build: provide a stub so the accessor still links if
 // referenced. Never called (the facade only selects it under FREEINK_DRIVER_LGFX_EPD).
