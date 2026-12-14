@@ -86,6 +86,13 @@ int getLgfxFastLut();
 bool setLgfxWindowMode(int mode);
 int getLgfxWindowMode();
 
+// Floor under one scan pass, in microseconds, 0-100000. A pixel holds its drive
+// level from one gate pulse to the next, so the pass period is the dose each
+// waveform step delivers; scoping the scan to a small band shortens it, and the
+// tables were tuned at whole-panel pass lengths. 0 = no floor.
+bool setLgfxMinPassUs(uint32_t us);
+uint32_t getLgfxMinPassUs();
+
 // Timing of the last whole-panel and the last window refresh, in microseconds,
 // as the driver saw them: prep is fill + write into Panel_EPD, scan is the wait
 // for the panel task. The last three fields come from the panel task itself

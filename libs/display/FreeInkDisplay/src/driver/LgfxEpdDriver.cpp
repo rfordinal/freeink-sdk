@@ -18,6 +18,7 @@
 namespace lgfx {
 inline namespace v1 {
 extern volatile bool epd_scan_scope __attribute__((weak));
+extern volatile uint32_t epd_min_pass_us __attribute__((weak));
 extern volatile uint32_t epd_last_passes __attribute__((weak));
 extern volatile uint32_t epd_last_blit_rows __attribute__((weak));
 extern volatile uint32_t epd_last_scan_us __attribute__((weak));
@@ -250,6 +251,11 @@ uint32_t nowUs() { return static_cast<uint32_t>(esp_timer_get_time()); }
 // displayWindow() mode, see setLgfxWindowMode().
 int g_windowMode = 2;
 
+// Floor under one scan pass, see setLgfxMinPassUs(). Pass length is the dose a
+// waveform step delivers, and a scoped pass over a marker-sized band is about
+// 9 ms where a whole panel takes 34-43 ms (board B, 2026-12-14).
+uint32_t g_minPassUs = 0;
+
 // True while the glass holds grey from displayGray(). A window then falls back
 // to a whole-panel push: the old path re-drove every grey pixel back to B/W on
 // the next fast frame, and a window would leave the grey outside its band
@@ -270,6 +276,7 @@ void readTaskCounters(LgfxRefreshTiming& t) {
 // that exists to measure it off.
 void applyScanScope() {
   if (&lgfx::epd_scan_scope != nullptr) lgfx::epd_scan_scope = (g_windowMode == 2);
+  if (&lgfx::epd_min_pass_us != nullptr) lgfx::epd_min_pass_us = g_minPassUs;
 }
 
 // Overlay the buffered LSB/MSB planes onto the B/W canvas the base push left
@@ -411,6 +418,25 @@ bool setLgfxWindowMode(int mode) {
 #else
   (void)mode;
   return false;
+#endif
+}
+
+bool setLgfxMinPassUs(uint32_t us) {
+#if FREEINK_DRIVER_LGFX_EPD
+  if (us > 100000) return false;
+  g_minPassUs = us;
+  return true;
+#else
+  (void)us;
+  return false;
+#endif
+}
+
+uint32_t getLgfxMinPassUs() {
+#if FREEINK_DRIVER_LGFX_EPD
+  return g_minPassUs;
+#else
+  return 0;
 #endif
 }
 
