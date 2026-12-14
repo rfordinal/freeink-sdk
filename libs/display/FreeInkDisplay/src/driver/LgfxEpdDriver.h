@@ -39,6 +39,14 @@ class LgfxEpdDriver : public PanelDriver {
   void deepSleep(EpdBus& bus) override;
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
 
+  // A real window. The base class drops the rectangle and pushes a whole panel
+  // (PanelDriver.h), which on this board costs the same ~1.1 s as any frame.
+  // Here only the band is expanded into the canvas and written to Panel_EPD, so
+  // the CPU prep scales with the window; with the patched Panel_EPD
+  // (scripts/patch_m5gfx.py in the firmware) the scan's PSRAM read does too.
+  void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
+                     uint16_t h, bool turnOff) override;
+
   // 16-gray path: the facade streams LSB/MSB 1-bpp planes (whole or in strips);
   // displayGray combines them with the B/W base into the panel's 8-bit gray canvas.
   GrayscaleCapabilities grayscaleCapabilities(GrayscaleMode mode = GrayscaleMode::Overlay) const override {
@@ -69,5 +77,28 @@ PanelDriver& lgfxEpdDriver();
 // device (T-273).
 bool setLgfxFastLut(int which);
 int getLgfxFastLut();
+
+// How displayWindow() works, for timing the same binary three ways on one board:
+// 0 = whole panel, as before 2026-12-14 (the base-class behaviour);
+// 1 = scoped prep, whole-panel blit in the scan;
+// 2 = scoped prep and scoped blit (the default).
+// A measurement hook, same status as setLgfxFastLut().
+bool setLgfxWindowMode(int mode);
+int getLgfxWindowMode();
+
+// Timing of the last whole-panel and the last window refresh, in microseconds,
+// as the driver saw them: prep is fill + write into Panel_EPD, scan is the wait
+// for the panel task. The last three fields come from the panel task itself
+// (patched Panel_EPD): passes, rows actually blitted summed over the passes,
+// and the task's own scan time. All zero where the build has no such driver.
+struct LgfxRefreshTiming {
+  uint32_t prepUs = 0;
+  uint32_t scanUs = 0;
+  uint16_t x = 0, y = 0, w = 0, h = 0;
+  uint32_t passes = 0;
+  uint32_t blitRows = 0;
+  uint32_t taskScanUs = 0;
+};
+void getLgfxRefreshTiming(LgfxRefreshTiming& full, LgfxRefreshTiming& window);
 
 }  // namespace freeink

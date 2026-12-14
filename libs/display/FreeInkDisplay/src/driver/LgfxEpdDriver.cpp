@@ -7,8 +7,23 @@
 #if FREEINK_DRIVER_LGFX_EPD
 #include <M5GFX.h>  // pulls LovyanGFX; added to lib_deps only on the LilyGo env
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <lgfx/v1/platforms/esp32/Bus_EPD.h>
+
 #include <lgfx/v1/platforms/esp32/Panel_EPD.hpp>
+
+// Defined only when the firmware's scripts/patch_m5gfx.py has patched Panel_EPD.
+// Weak, so the SDK still links against a stock M5GFX: every address is then
+// null, scan scoping is simply absent, and the timing reports zero passes.
+namespace lgfx {
+inline namespace v1 {
+extern volatile bool epd_scan_scope __attribute__((weak));
+extern volatile uint32_t epd_last_passes __attribute__((weak));
+extern volatile uint32_t epd_last_blit_rows __attribute__((weak));
+extern volatile uint32_t epd_last_scan_us __attribute__((weak));
+extern volatile uint32_t epd_frames __attribute__((weak));
+}  // namespace v1
+}  // namespace lgfx
 #endif
 
 namespace freeink {
@@ -182,8 +197,10 @@ bool lastPushUsedCleanBank();
 lgfx::epd_mode::epd_mode_t epdModeFor(RefreshMode m) {
   switch (m) {
     case RefreshMode::Full:
-    case RefreshMode::Half: return lgfx::epd_mode::epd_text;
-    default: return g_fastMode;
+    case RefreshMode::Half:
+      return lgfx::epd_mode::epd_text;
+    default:
+      return g_fastMode;
   }
 }
 
@@ -211,19 +228,50 @@ void allocCanvas(uint16_t w, uint16_t h) {
   if (!g_msb) g_msb = static_cast<uint8_t*>(heap_caps_malloc(planeBytes, MALLOC_CAP_SPIRAM));
 }
 
-// Expand a 1-bpp B/W frame (bit set = white) into the 8-bit gray canvas.
-void fillCanvasBW(const uint8_t* fb) {
+// Expand a 1-bpp B/W frame (bit set = white) into the 8-bit gray canvas, over
+// the byte-aligned rectangle given (x and w in pixels, multiples of 8).
+void fillCanvasBWRect(const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
   if (!g_canvas) return;
   auto* dst = static_cast<uint8_t*>(g_canvas->getBuffer());
   if (!dst) return;
-  for (uint16_t y = 0; y < g_h; ++y) {
-    const uint8_t* src = fb + static_cast<uint32_t>(y) * g_wb;
-    uint8_t* drow = dst + static_cast<uint32_t>(y) * g_w;
-    for (uint16_t bx = 0; bx < g_wb; ++bx) {
+  const uint16_t bx0 = x / 8, bx1 = (x + w) / 8;
+  for (uint16_t row = y; row < y + h; ++row) {
+    const uint8_t* src = fb + static_cast<uint32_t>(row) * g_wb;
+    uint8_t* drow = dst + static_cast<uint32_t>(row) * g_w;
+    for (uint16_t bx = bx0; bx < bx1; ++bx) {
       const uint8_t b = src[bx];
       for (uint8_t bit = 0; bit < 8; ++bit) drow[bx * 8 + bit] = (b & (0x80 >> bit)) ? kGrayWhite : kGrayBlack;
     }
   }
+}
+
+void fillCanvasBW(const uint8_t* fb) { fillCanvasBWRect(fb, 0, 0, g_w, g_h); }
+
+uint32_t nowUs() { return static_cast<uint32_t>(esp_timer_get_time()); }
+
+// displayWindow() mode, see setLgfxWindowMode().
+int g_windowMode = 2;
+
+// True while the glass holds grey from displayGray(). A window then falls back
+// to a whole-panel push: the old path re-drove every grey pixel back to B/W on
+// the next fast frame, and a window would leave the grey outside its band
+// standing. Ssd1677Driver::displayWindow makes the same call for the same state.
+bool g_greyOnGlass = false;
+
+LgfxRefreshTiming g_timeFull, g_timeWindow;
+
+void readTaskCounters(LgfxRefreshTiming& t) {
+  if (&lgfx::epd_last_passes == nullptr) return;
+  t.passes = lgfx::epd_last_passes;
+  t.blitRows = lgfx::epd_last_blit_rows;
+  t.taskScanUs = lgfx::epd_last_scan_us;
+}
+
+// The patched panel task narrows its blit to rows it actually armed. That is
+// exact for any frame, whole-panel included, so it is on except in the one mode
+// that exists to measure it off.
+void applyScanScope() {
+  if (&lgfx::epd_scan_scope != nullptr) lgfx::epd_scan_scope = (g_windowMode == 2);
 }
 
 // Overlay the buffered LSB/MSB planes onto the B/W canvas the base push left
@@ -271,12 +319,17 @@ lgfx::epd_mode::epd_mode_t g_lastBaseEpdMode = lgfx::epd_mode::epd_fast;
 
 bool lastPushUsedCleanBank() { return g_lastBaseEpdMode == lgfx::epd_mode::epd_text; }
 
-void pushCanvas(lgfx::epd_mode::epd_mode_t epdMode) {
-  if (!g_canvas) return;
+// Returns the microseconds spent waiting for the panel task, so a caller can
+// split prep from scan.
+uint32_t pushCanvas(lgfx::epd_mode::epd_mode_t epdMode) {
+  if (!g_canvas) return 0;
   g_dev.waitDisplay();
   g_dev.setEpdMode(epdMode);
+  applyScanScope();
   g_canvas->pushSprite(0, 0);  // commits to the panel; Panel_EPD runs the refresh
+  const uint32_t t = nowUs();
   g_dev.waitDisplay();
+  return nowUs() - t;
 }
 
 // Re-tag every pixel so the clean-bank refresh that follows scrubs the whole
@@ -352,6 +405,35 @@ bool setLgfxFastLut(int which) {
 #endif
 }
 
+bool setLgfxWindowMode(int mode) {
+#if FREEINK_DRIVER_LGFX_EPD
+  if (mode < 0 || mode > 2) return false;
+  g_windowMode = mode;
+  return true;
+#else
+  (void)mode;
+  return false;
+#endif
+}
+
+int getLgfxWindowMode() {
+#if FREEINK_DRIVER_LGFX_EPD
+  return g_windowMode;
+#else
+  return 0;
+#endif
+}
+
+void getLgfxRefreshTiming(LgfxRefreshTiming& full, LgfxRefreshTiming& window) {
+#if FREEINK_DRIVER_LGFX_EPD
+  full = g_timeFull;
+  window = g_timeWindow;
+#else
+  full = LgfxRefreshTiming{};
+  window = LgfxRefreshTiming{};
+#endif
+}
+
 int getLgfxFastLut() {
 #if FREEINK_DRIVER_LGFX_EPD
   return g_fastMode == lgfx::epd_mode::epd_fastest ? 1 : 0;
@@ -387,16 +469,80 @@ void LgfxEpdDriver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev,
   (void)bus;
   (void)prev;
 #if FREEINK_DRIVER_LGFX_EPD
+  const uint32_t t0 = nowUs();
   fillCanvasBW(fb);  // expand the 1-bpp frame into the gray canvas
   const auto epdMode = epdModeFor(mode);
   if (epdMode == lgfx::epd_mode::epd_text) normalizeForCleanBank();
   g_lastBaseEpdMode = epdMode;
-  pushCanvas(g_lastBaseEpdMode);
+  const uint32_t scan = pushCanvas(g_lastBaseEpdMode);
+  g_greyOnGlass = false;
+  g_timeFull.scanUs = scan;
+  g_timeFull.prepUs = nowUs() - t0 - scan;
+  g_timeFull.x = 0;
+  g_timeFull.y = 0;
+  g_timeFull.w = g_w;
+  g_timeFull.h = g_h;
+  readTaskCounters(g_timeFull);
   if (turnOff) g_dev.sleep();
 #else
   (void)fb;
   (void)mode;
   (void)turnOff;
+#endif
+}
+
+void LgfxEpdDriver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
+                                  uint16_t w, uint16_t h, bool turnOff) {
+#if FREEINK_DRIVER_LGFX_EPD
+  // Anything this path cannot do exactly goes the old way rather than half-way:
+  // a misaligned or out-of-panel rectangle, no canvas, or grey on the glass.
+  const bool usable = g_windowMode != 0 && g_canvas && fb && w > 0 && h > 0 && (x % 8) == 0 && (w % 8) == 0 &&
+                      x + w <= g_w && y + h <= g_h && !g_greyOnGlass;
+  if (!usable) {
+    display(bus, fb, prev, RefreshMode::Fast, turnOff);
+    return;
+  }
+  const uint32_t t0 = nowUs();
+  // The canvas stays a copy of the last frame written, band by band. Filling
+  // only the band is safe because only the band is written to Panel_EPD below:
+  // the "private shadow" trap in t5s3-partial-refresh.md section 2b is scoping
+  // the fill while still pushing the whole sprite, which would push stale
+  // pixels. The next whole-panel display() refills all of it anyway, and the
+  // grey overlay reads it as its base (overlayCanvasGray).
+  fillCanvasBWRect(fb, x, y, w, h);
+  g_lastBaseEpdMode = g_fastMode;
+  g_dev.waitDisplay();
+  g_dev.setEpdMode(g_fastMode);
+  applyScanScope();
+  // One write transaction around the rows: Panel::endWrite() queues the
+  // refresh (auto-display) only when the outermost transaction closes, so the
+  // band reaches the panel task as one rectangle and not as h one-row frames.
+  // The cast is the one t5s3-partial-refresh.md section 5 names: a plain
+  // `const uint8_t*` would be read as rgb332.
+  const auto* canvas = static_cast<const uint8_t*>(g_canvas->getBuffer());
+  g_dev.startWrite();
+  for (uint16_t row = 0; row < h; ++row) {
+    const uint8_t* src = canvas + static_cast<uint32_t>(y + row) * g_w + x;
+    g_dev.pushImage(x, y + row, w, 1, reinterpret_cast<const lgfx::grayscale_t*>(src));
+  }
+  g_dev.endWrite();
+  const uint32_t t1 = nowUs();
+  g_dev.waitDisplay();
+  const uint32_t t2 = nowUs();
+  g_timeWindow.prepUs = t1 - t0;
+  g_timeWindow.scanUs = t2 - t1;
+  g_timeWindow.x = x;
+  g_timeWindow.y = y;
+  g_timeWindow.w = w;
+  g_timeWindow.h = h;
+  readTaskCounters(g_timeWindow);
+  if (turnOff) g_dev.sleep();
+#else
+  (void)x;
+  (void)y;
+  (void)w;
+  (void)h;
+  display(bus, fb, prev, RefreshMode::Fast, turnOff);
 #endif
 }
 
@@ -448,6 +594,7 @@ void LgfxEpdDriver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, co
   // while display() maps HALF/FULL to epd_text, so a page refreshed with either
   // of those flashed when its AA pass ran.
   pushCanvas(g_lastBaseEpdMode);
+  g_greyOnGlass = true;
   if (turnOff) g_dev.sleep();
 #else
   (void)fb;
@@ -497,7 +644,8 @@ PanelDriver& lgfxEpdDriver() {
   return instance;
 }
 #elif FREEINK_DRIVER_LGFX_EPD
-#error "FREEINK_DRIVER_LGFX_EPD requires a board config: define `const LgfxEpdConfig& yourConfig();` in namespace freeink and build with -DFREEINK_LGFX_EPD_CONFIG=yourConfig"
+#error \
+    "FREEINK_DRIVER_LGFX_EPD requires a board config: define `const LgfxEpdConfig& yourConfig();` in namespace freeink and build with -DFREEINK_LGFX_EPD_CONFIG=yourConfig"
 #else
 // Driver not selected in this build: provide a stub so the accessor still links if
 // referenced. Never called (the facade only selects it under FREEINK_DRIVER_LGFX_EPD).
