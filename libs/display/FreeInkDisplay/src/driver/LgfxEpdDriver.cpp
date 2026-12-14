@@ -252,9 +252,18 @@ uint32_t nowUs() { return static_cast<uint32_t>(esp_timer_get_time()); }
 int g_windowMode = 2;
 
 // Floor under one scan pass, see setLgfxMinPassUs(). Pass length is the dose a
-// waveform step delivers, and a scoped pass over a marker-sized band is about
-// 9 ms where a whole panel takes 34-43 ms (board B, 2026-12-14).
-uint32_t g_minPassUs = 0;
+// waveform step delivers: a pixel holds its level from one gate pulse to the
+// next. A scoped pass over a marker-sized band is about 10 ms where a whole
+// panel takes 34-43 ms, and the fast table was tuned at the long one.
+//
+// Judged on board B, 2026-12-14, same build, text changed by windows after a
+// clean map: no floor -> visibly grey letters; 34 ms -> as black as text drawn
+// by whole-panel frames. 34 ms is T-269's measured whole-panel pass at full
+// clock. OpenTrailPaper pads its skipped-row passes back to full length for
+// the same reason (tools/epd_row_skip_patch.py there). Lowering this is a
+// table change (T-273), not a free speed-up, and cold glass needs more dose,
+// not less.
+uint32_t g_minPassUs = 34000;
 
 // True while the glass holds grey from displayGray(). A window then falls back
 // to a whole-panel push: the old path re-drove every grey pixel back to B/W on
